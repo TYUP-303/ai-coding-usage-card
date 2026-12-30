@@ -67,18 +67,24 @@ const j = async (r) => { if (!r.ok) throw new Error(`${r.status} ${await r.text(
 // --- usage data (this device, from local ccusage logs) ---
 const local = JSON.parse(sh(`"${NPX}" -y ccusage@latest --json`, true));
 
-const toolDailyOf = (cmd) => {
-  try {
-    const d = JSON.parse(sh(`"${NPX}" -y ccusage@latest ${cmd} daily --json`));
-    const out = {};
-    for (const x of d.daily || []) {
-      const c = x.costUSD ?? x.totalCost ?? 0;
-      if (c > 0) out[x.period] = c;
+// --- per-tool split, derived from the model names in the ledger ---
+// Not from `ccusage <agent> daily`: those only see logs still on disk (and key rows
+// by `date`, not `period`), while the ledger keeps every model of every day.
+// Models no other tool claims stay with Claude Code. Antigravity serves Gemini plus
+// gpt-oss / placeholder models, so those count as Gemini, not Codex.
+const TOOL_MODELS = [
+  ['Gemini', /^(gemini|gpt-oss|model_placeholder)/i],
+  ['Codex', /^(gpt|codex)/i],
+];
+const toolDailyFrom = (days = []) => {
+  const out = Object.fromEntries(TOOL_MODELS.map(([name]) => [name, {}]));
+  for (const day of days)
+    for (const m of day.modelBreakdowns || []) {
+      const tool = TOOL_MODELS.find(([, re]) => re.test(m.modelName))?.[0];
+      if (tool && m.cost > 0) out[tool][day.period] = (out[tool][day.period] || 0) + m.cost;
     }
-    return out;
-  } catch { return {}; }
+  return out;
 };
-const newToolDaily = { Codex: toolDailyOf('codex'), Gemini: toolDailyOf('gemini'), Copilot: toolDailyOf('copilot') };
 
 // --- fetch existing device snapshots ---
 const ref = await j(await api(`repos/${REPO}/git/ref/heads/main`));
@@ -118,29 +124,7 @@ const mergeDaily = (oldDaily = [], newDaily = []) => {
   return [...map.values()].sort((a, b) => a.period.localeCompare(b.period));
 };
 
-const mergeToolDaily = (oldTD = {}, newTD = {}) => {
-  const names = new Set([...Object.keys(oldTD), ...Object.keys(newTD)]);
-  const merged = {};
-  for (const name of names) {
-    const o = oldTD[name] || {}, n = newTD[name] || {};
-    const periods = new Set([...Object.keys(o), ...Object.keys(n)]);
-    const days = {};
-    for (const p of periods) days[p] = Math.max(o[p] || 0, n[p] || 0);
-    merged[name] = days;
-  }
-  return merged;
-};
-
-// v1 -> v2 migration (one-time): fold the old cumulative per-tool total into a
-// fixed legacy bucket, since v1 snapshots have no day-level tool breakdown.
-const toolLegacy = old?.toolDaily
-  ? (old.toolLegacy || {})
-  : Object.fromEntries((old?.tools || [])
-      .filter(([name]) => name !== 'Claude Code')
-      .map(([name, cost]) => [name, Math.max(0, cost - sumValues(newToolDaily[name] || {}))]));
-
 const mergedDaily = mergeDaily(old?.daily, local.daily);
-const mergedToolDaily = mergeToolDaily(old?.toolDaily, newToolDaily);
 const snapTotals = Object.fromEntries(totalKeys.map((k) => [k, sum(mergedDaily, k)]));
 const snapshot = {
   version: 2,
@@ -148,8 +132,8 @@ const snapshot = {
   updatedAt: new Date().toISOString(),
   totals: snapTotals,
   daily: mergedDaily,
-  toolDaily: mergedToolDaily,
-  toolLegacy,
+  toolDaily: toolDailyFrom(mergedDaily),
+  toolLegacy: old?.toolLegacy || {},
   ...(old?.baseline ? { baseline: old.baseline } : {}),
 };
 
@@ -180,15 +164,13 @@ const daily = [...dailyMap.values()].sort((a, b) => a.period.localeCompare(b.per
 if (sum(daily, 'totalTokens') + baselineTokens !== headlineTotals.totalTokens)
   console.warn('warning: merged daily totals do not match the all-time total — check device snapshots');
 
-const deviceToolTotal = (snap, name) =>
-  snap.toolDaily
-    ? sumValues(snap.toolDaily[name] || {}) + (snap.toolLegacy?.[name] || 0)
-    : snap.tools?.find(([n]) => n === name)?.[1] || 0;
-const otherNames = [...new Set(snapshots.flatMap((x) =>
-  [...Object.keys(x.toolDaily || {}), ...(x.tools || []).map(([n]) => n).filter((n) => n !== 'Claude Code')]))];
-const others = otherNames
-  .map((name) => [name, snapshots.reduce((t, s) => t + deviceToolTotal(s, name), 0)])
-  .filter(([, c]) => c > 0);
+// Every device is split from its own ledger here, so snapshots written by an older
+// script (toolDaily collapsed under one "undefined" date) still render correctly.
+const splits = snapshots.map((x) => toolDailyFrom(x.daily));
+const others = TOOL_MODELS
+  .map(([name]) => [name, splits.reduce((t, s) => t + sumValues(s[name]), 0)])
+  .filter(([, c]) => c > 0)
+  .sort((a, b) => b[1] - a[1]);
 const tools = [['Claude Code', headlineTotals.totalCost - others.reduce((s, [, c]) => s + c, 0)], ...others];
 
 // --- FX ---

@@ -45,7 +45,7 @@ One run generates all four — embed whichever you like:
 | COST | API-equivalent cost in USD + 3 currencies of your choice (live FX rates, free API) |
 | TOKEN MIX | Output / input / cache read / cache write |
 | ACTIVITY | Active days, avg per day, peak day, top model |
-| BY TOOL | Per-tool cost split (Claude Code / Codex / Gemini / Copilot) |
+| BY TOOL | Per-tool cost split by model name (Claude Code / Codex / Gemini, incl. Antigravity) |
 | GRASS | Contribution-graph-style heatmap of daily cost |
 
 > "API-equivalent" because subscription users (Claude Max etc.) don't actually pay per token — the number is what the same usage would cost on the API. That's the fun part.
